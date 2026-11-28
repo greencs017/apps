@@ -30,8 +30,11 @@
   // (correo de la familia guardado en Green Apps, o si ya se abrió la aplicación en este dispositivo).
   // Los correos se guardan como huella SHA-256 para no publicarlos. El acceso real lo valida cada aplicación.
   const FAMILY_APPS = [
-    { id: 'nuestro-bebe', name: 'Nuestro Bebé', desc: 'Diario del embarazo y del bebé', path: '../nuestro-bebe/', icon: '../nuestro-bebe/icon-192.png?v=1',
-      flag: 'greenapps.family.nuestro-bebe',
+    { id: 'nuestro-bebe', short: 'Nuestro Bebé', name: 'Nuestro Bebé', desc: 'Diario del embarazo y del bebé', path: '../nuestro-bebe/', icon: '../nuestro-bebe/icon-192.png?v=1',
+      flag: 'greenapps.family.nuestro-bebe', family: true,
+      // Papá y mamá editan (se definen en Vercel); la familia que se agrega desde el panel solo puede mirar.
+      api: 'https://nuestro-bebe-psi.vercel.app/api/green-apps',
+      roles: { padres: 'Papá/Mamá · edita', familia: 'Familia · solo mira' }, addLabel: 'Nuestro Bebé · familia (solo mirar)',
       emails: ['f362769f2e40e73b2dbb692b689669507562015d9b167e3b7fa86ba82b19fcc4', 'f67b754c2ac747c2f2b58c442365b8a7f25c58212fefa20a5d9717cbdf3c6b41'] }
   ];
   const CLIENT_ID = '892491045559-mt2b7iabv71djbu6icf6rpl2a2fa90e8.apps.googleusercontent.com';
@@ -75,11 +78,17 @@
       return j.data;
     } finally { clearTimeout(timer); }
   }
+  // Aplicaciones familiares con servicio de acceso: dicen si el correo puede entrar y abren su panel al administrador.
+  let familyResults = [];
+  const askFamily = body => Promise.all(FAMILY_APPS.filter(app => app.api).map(app => ask(app, body).then(data => ({ app, data }), () => ({ app }))));
   async function askAll(body) {
+    const famP = askFamily(body);
     const out = await Promise.all(APPS.map(app => ask(app, body).then(data => ({ app, data }), error => ({ app, error: error.name === 'AbortError' ? 'No respondió a tiempo.' : 'Sin conexión con el servicio.' }))));
     const known = new Set(store.get(KNOWN_KEY).split(',').filter(Boolean));
     out.forEach(r => { if (r.data) r.data.acceso === 'AUTORIZADO' ? known.add(r.app.id) : known.delete(r.app.id); });
     store.set(KNOWN_KEY, [...known].join(','));
+    familyResults = await famP;
+    familyResults.forEach(r => { if (r.data && r.data.acceso === 'AUTORIZADO' && !familyVisible.includes(r.app)) { store.set(r.app.flag, '1'); familyVisible.push(r.app); } });
     return out;
   }
 
@@ -128,7 +137,11 @@
     $('greeting').textContent = name ? 'Hola, ' + (name === 'Administrador' ? 'administrador' : name.split(' ')[0]) : 'Tus aplicaciones en un solo lugar';
     $('otherApps').hidden = !otherCount;
     $('login').hidden = !(recognized === 0 || pendingLink > 0 || showLogin);
-    const adminApps = results.filter(r => r.data && r.data.owner && r.data.reconocido).map(r => r.app);
+    const adminApps = results.filter(r => r.data && r.data.owner && r.data.reconocido).map(r => r.app)
+      .concat(familyResults.filter(r => r.data && r.data.owner && r.data.reconocido).map(r => r.app));
+    // Quien solo tiene aplicaciones familiares (por ejemplo, un familiar en Nuestro Bebé) no necesita más.
+    const familyOnly = !mine && familyResults.some(r => r.data && r.data.acceso === 'AUTORIZADO' && !r.data.owner);
+    if (familyOnly && !showLogin) $('login').hidden = true;
     // El administrador (Google) también ve las aplicaciones familiares.
     if (adminApps.length && FAMILY_APPS.some(app => !familyVisible.includes(app))) {
       FAMILY_APPS.forEach(app => store.set(app.flag, '1'));
@@ -142,7 +155,8 @@
     if (adminApps.length && !panelOpenedFromLink && new URLSearchParams(location.search).get('panel') === '1') {
       panelOpenedFromLink = true; $('openPanel').click();
     }
-    if (!mine) status(failed === APPS.length ? 'No fue posible revisar tus accesos. Revisa tu conexión y pulsa Actualizar.' : 'Aún no tienes aplicaciones vinculadas en este dispositivo. Ingresa tu correo para continuar.', failed === APPS.length);
+    if (!mine && familyVisible.length) status(familyVisible.length === 1 ? 'Tienes 1 aplicación.' : 'Tienes ' + familyVisible.length + ' aplicaciones.');
+    else if (!mine) status(failed === APPS.length ? 'No fue posible revisar tus accesos. Revisa tu conexión y pulsa Actualizar.' : 'Aún no tienes aplicaciones vinculadas en este dispositivo. Ingresa tu correo para continuar.', failed === APPS.length);
     else status(mine === 1 ? 'Tienes 1 aplicación.' : 'Tienes ' + mine + ' aplicaciones.');
   }
 
@@ -243,9 +257,22 @@
     const head = el('div', 'person-head');
     head.append(el('strong', '', p.nombre || p.email), el('small', '', p.email));
     box.appendChild(head);
+    // Quien solo está en apps familiares (p. ej. la familia de Nuestro Bebé) no muestra las apps institucionales.
+    const onlyFamily = !panelApps.some(app => !app.family && p.apps[app.id]);
     for (const app of panelApps) {
       const u = p.apps[app.id], estado = u ? u.estado : 'SIN';
       const row = el('div', 'app-row');
+      if (onlyFamily && !app.family) continue;
+      if (app.family) {
+        // Apps familiares: solo aparecen en las personas que ya tienen acceso (se agregan con «Agregar persona»).
+        if (!u) continue;
+        row.append(el('span', 'app-name', app.short), el('span', 'chip AUTORIZADO', (app.roles || {})[u.rol] || 'Autorizado'));
+        if (u.rol === 'padres') row.appendChild(el('span', 'devices', 'Se cambia en Vercel'));
+        else row.appendChild(action('Quitar acceso', 'bad', () => adminDo(app, 'eliminar', { email: p.email }),
+          '¿Quitar el acceso de ' + (p.nombre || p.email) + ' a ' + app.short + '?'));
+        box.appendChild(row);
+        continue;
+      }
       row.append(el('span', 'app-name', app.short), el('span', 'chip ' + estado, STATE_TEXT[estado] || estado));
       if (u && estado === 'AUTORIZADO') {
         const bound = Object.entries(u.dispositivos || {}).filter(([, v]) => v).map(([k]) => DEVICE_TEXT[k] || k);
@@ -268,8 +295,9 @@
       box.appendChild(row);
     }
     const foot = el('div', 'person-foot');
+    if (!panelApps.some(app => p.apps[app.id] && p.apps[app.id].rol !== 'padres')) return box;
     foot.appendChild(action('Eliminar de todas', 'bad', async () => {
-      for (const app of panelApps) if (p.apps[app.id]) await adminDo(app, 'eliminar', { email: p.email });
+      for (const app of panelApps) if (p.apps[app.id] && p.apps[app.id].rol !== 'padres') await adminDo(app, 'eliminar', { email: p.email });
     }, '¿Eliminar a ' + (p.nombre || p.email) + ' de todas las aplicaciones? Deberá solicitar acceso de nuevo.'));
     box.appendChild(foot);
     return box;
@@ -287,8 +315,10 @@
     const fs = $('addApps');
     fs.querySelectorAll('label').forEach(x => x.remove());
     for (const app of panelApps) {
-      const l = el('label'), c = el('input'); c.type = 'checkbox'; c.value = app.id; c.checked = true;
-      l.append(c, document.createTextNode(app.name)); fs.appendChild(l);
+      const l = el('label'), c = el('input'); c.type = 'checkbox'; c.value = app.id; c.checked = !app.family;
+      // Al marcar una app familiar se desmarcan las institucionales (un familiar normalmente no las usa).
+      if (app.family) c.onchange = () => { if (c.checked) fs.querySelectorAll('input').forEach(x => { if (x !== c && !panelApps.find(a => a.id === x.value).family) x.checked = false; }); };
+      l.append(c, document.createTextNode(app.addLabel || app.name)); fs.appendChild(l);
     }
   }
   $('openPanel').onclick = () => {
@@ -315,6 +345,8 @@
   // El permiso se pide en esta página principal y desde una pulsación real (requisito de iPhone/iPad).
   const ONESIGNAL_APP_ID = '0956c8db-37fb-4a11-98bd-397d121ae8fa';
   let oneSignal = null, pushPromise = null;
+  // Las aplicaciones familiares tienen sus propios avisos (no usan OneSignal).
+  const pushApps = () => panelApps.filter(app => !app.family);
   const pushStatus = t => { $('pushStatus').textContent = t || ''; };
   function loadPush() {
     if (pushPromise) return pushPromise;
@@ -345,7 +377,7 @@
   async function registerEverywhere(id) {
     const list = $('pushList'); list.textContent = '';
     let ok = 0;
-    for (const app of panelApps) {
+    for (const app of pushApps()) {
       let text;
       try {
         const r = await ask(app, { op: 'admin', accion: 'registrarPush', subscriptionId: id });
@@ -355,7 +387,7 @@
       } catch (e) { text = e.message; }
       list.appendChild(el('li', '', app.short + ': ' + text));
     }
-    pushStatus(ok === panelApps.length ? 'Listo: recibirás los avisos de las ' + ok + ' aplicaciones.' : 'Avisos activos en ' + ok + ' de ' + panelApps.length + ' aplicaciones.');
+    pushStatus(ok === pushApps().length ? 'Listo: recibirás los avisos de las ' + ok + ' aplicaciones.' : 'Avisos activos en ' + ok + ' de ' + pushApps().length + ' aplicaciones.');
   }
   $('pushOn').onclick = () => {
     if (!oneSignal) return;
@@ -375,7 +407,7 @@
   $('pushTest').onclick = async () => {
     pushStatus('Enviando prueba…');
     const out = [];
-    for (const app of panelApps) {
+    for (const app of pushApps()) {
       try { const r = await ask(app, { op: 'admin', accion: 'probarPush' }); out.push(app.short + ': ' + (r.hecho ? 'enviada' : 'no enviada')); }
       catch (e) { out.push(app.short + ': ' + e.message); }
     }
@@ -391,12 +423,12 @@
     pushStatus('Guardando la clave…');
     const list = $('pushList'); list.textContent = '';
     let ok = 0;
-    for (const app of panelApps) {
+    for (const app of pushApps()) {
       try { await ask(app, { op: 'admin', accion: 'configurarClavePush', apiKey }); ok++; list.appendChild(el('li', '', app.short + ': clave guardada')); }
       catch (err) { list.appendChild(el('li', '', app.short + ': ' + err.message)); }
     }
     $('pushKey').value = ''; btn.disabled = false;
-    pushStatus(ok === panelApps.length ? 'Clave guardada en las ' + ok + ' aplicaciones. Ahora pulsa «Activar notificaciones» y luego «Enviar una prueba».' : 'Clave guardada en ' + ok + ' de ' + panelApps.length + ' aplicaciones.');
+    pushStatus(ok === pushApps().length ? 'Clave guardada en las ' + ok + ' aplicaciones. Ahora pulsa «Activar notificaciones» y luego «Enviar una prueba».' : 'Clave guardada en ' + ok + ' de ' + pushApps().length + ' aplicaciones.');
   };
 
   async function sha256(text) {
