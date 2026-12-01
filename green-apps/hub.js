@@ -209,6 +209,7 @@
   const STATE_TEXT = { AUTORIZADO: 'Autorizado', PENDIENTE: 'Pendiente', RECHAZADO: 'Rechazado', SIN: 'Sin acceso' };
   const DEVICE_TEXT = { mobile: 'móvil', tablet: 'tablet', desktop: 'computador' };
   const pstatus = (t, e = false) => { $('panelStatus').textContent = t || ''; $('panelStatus').classList.toggle('error', !!e); };
+  let panelLoaded = false;
   async function loadPanel(apps, quiet = false) {
     panelApps = apps;
     if (!quiet) pstatus('Cargando autorizaciones…');
@@ -220,6 +221,7 @@
       if (!p.nombre && u.nombre) p.nombre = u.nombre;
       p.apps[l.app.id] = u; people.set(key, p);
     }
+    panelLoaded = true;
     const pending = [...people.values()].filter(needsAttention).length;
     $('panelBadge').hidden = !pending; $('panelBadge').textContent = pending;
     if (!$('panel').hidden) renderPanel();
@@ -238,10 +240,18 @@
     return b;
   }
   async function adminDo(app, accion, extra) { await ask(app, { op: 'admin', accion, ...extra }); }
-  function personCard(p) {
-    const box = el('div', 'person' + (needsAttention(p) ? ' attention' : ''));
-    const head = el('div', 'person-head');
-    head.append(el('strong', '', p.nombre || p.email), el('small', '', p.email));
+  const authorizedIn = p => panelApps.filter(app => p.apps[app.id] && p.apps[app.id].estado === 'AUTORIZADO');
+  function personCard(p, open) {
+    const box = el('details', 'person' + (needsAttention(p) ? ' attention' : ''));
+    box.open = !!open;
+    const head = el('summary', 'person-head');
+    const who = el('span', 'who');
+    who.append(el('strong', '', p.nombre || p.email), el('small', '', p.email));
+    const ok = authorizedIn(p);
+    const tags = el('span', 'tags');
+    if (ok.length) ok.forEach(app => tags.appendChild(el('span', 'chip AUTORIZADO', app.short)));
+    else tags.appendChild(el('span', 'chip SIN', 'Sin aplicaciones autorizadas'));
+    head.append(who, tags);
     box.appendChild(head);
     for (const app of panelApps) {
       const u = p.apps[app.id], estado = u ? u.estado : 'SIN';
@@ -278,12 +288,15 @@
     const all = [...people.values()].sort((a, b) => (a.nombre || a.email).localeCompare(b.nombre || b.email, 'es'));
     const pend = all.filter(needsAttention);
     const pbox = $('pending'); pbox.textContent = '';
-    if (pend.length) { pbox.appendChild(el('h3', '', 'Solicitudes por revisar (' + pend.length + ')')); pend.forEach(p => pbox.appendChild(personCard(p))); }
+    if (pend.length) { pbox.appendChild(el('h3', '', 'Solicitudes por revisar (' + pend.length + ')')); pend.forEach(p => pbox.appendChild(personCard(p, true))); }
     const q = $('search').value.trim().toLowerCase();
     const list = $('people'); list.textContent = '';
-    const shown = all.filter(p => !needsAttention(p) && (!q || (p.nombre + ' ' + p.email).toLowerCase().includes(q)));
-    shown.forEach(p => list.appendChild(personCard(p)));
-    if (!shown.length) list.appendChild(el('p', 'note', q ? 'Nadie coincide con la búsqueda.' : 'No hay más personas registradas.'));
+    const shown = all.filter(p => !needsAttention(p) && (!q || (p.nombre + ' ' + p.email + ' ' + authorizedIn(p).map(a => a.short + ' ' + a.name).join(' ')).toLowerCase().includes(q)));
+    const withAccess = all.filter(p => authorizedIn(p).length).length;
+    $('peopleTitle').textContent = panelLoaded ? 'Personas (' + withAccess + ' con acceso)' : 'Personas';
+    shown.forEach(p => list.appendChild(personCard(p, !!q && shown.length === 1)));
+    if (!shown.length) list.appendChild(el('p', 'note', !panelLoaded ? 'Cargando personas…' : q ? 'Nadie coincide con la búsqueda.' : 'No hay más personas registradas.'));
+    if (panelLoaded && panelErrors.length) list.appendChild(el('p', 'note error', 'No se pudo leer la lista de: ' + panelErrors.map(l => l.app.short + ' (' + l.error + ')').join(', ') + '. Pulsa «Actualizar».'));
     const fs = $('addApps');
     fs.querySelectorAll('label').forEach(x => x.remove());
     for (const app of panelApps) {
